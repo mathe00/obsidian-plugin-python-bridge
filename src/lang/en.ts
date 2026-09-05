@@ -191,4 +191,32 @@ export default {
   ACTIVATION_WARNING_READMORE: 'Read more about security considerations',
   ACTIVATION_WARNING_CANCEL: 'Cancel',
   ACTIVATION_WARNING_ACTIVATE_ANYWAY: 'Activate anyway',
+
+  // --- Security (v2.1.0) ---
+  SETTINGS_SECURITY_TITLE: 'Security',
+  SETTINGS_AUTH_TOKEN_NAME: 'API bearer token',
+  SETTINGS_AUTH_TOKEN_DESC:
+    'Required as "Authorization: Bearer <token>" on every request to the bridge HTTP server. Scripts run from this plugin receive it automatically via the OBSIDIAN_BRIDGE_TOKEN environment variable.',
+  SETTINGS_AUTH_COPY_BUTTON: 'Copy',
+  NOTICE_AUTH_TOKEN_COPIED: 'Bearer token copied to clipboard.',
+  SETTINGS_AUTH_REGENERATE_NAME: 'Regenerate',
+  NOTICE_AUTH_TOKEN_REGENERATED:
+    'Bearer token regenerated. Update external clients (scripts receive the new token automatically).',
+  SETTINGS_URI_TRIGGERS_NAME: 'Allow obsidian:// URI triggers',
+  SETTINGS_URI_TRIGGERS_DESC:
+    'Permits launching scripts via obsidian://python-bridge?run=<script>&args=<json>. Any local application can craft such links — keep this off unless you need it.',
+  SETTINGS_ENFORCE_PERMISSIONS_NAME: 'Enforce script permissions',
+  SETTINGS_ENFORCE_PERMISSIONS_DESC:
+    'When enabled, scripts may only call actions matching the permission categories declared in their "# obsidian-permissions:" comment. When disabled (default), declarations are logged but not enforced.',
+  SETTINGS_ADVANCED_TITLE: 'Advanced',
+  SETTINGS_DISCOVERY_MODE_NAME: 'Settings discovery mode',
+  SETTINGS_DISCOVERY_MODE_DESC:
+    '"Safe (AST)" parses define_settings() without running your scripts — no code executes during discovery. "Legacy (exec)" runs each script with --get-settings-json; only needed for dynamically computed settings.',
+  SETTINGS_DISCOVERY_MODE_AST: 'Safe (AST, never executes scripts)',
+  SETTINGS_DISCOVERY_MODE_EXEC: 'Legacy (executes scripts)',
+  SETTINGS_EXEC_TIMEOUT_NAME: 'Script execution timeout (seconds)',
+  SETTINGS_EXEC_TIMEOUT_DESC:
+    'Automatically kills scripts running longer than this. 0 disables the timeout.',
+  SETTINGS_SECRET_NOT_SET_PLACEHOLDER: 'Not set',
+  FORM_FIELD_REQUIRED_NOTICE: 'This required field is empty',
 };

@@ -18,6 +18,7 @@ connection test.  All subsequent HTTP communication is delegated to
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from typing import Any
@@ -74,6 +75,30 @@ class ObsidianPluginDevPythonToJS(
         # Connection pooling via requests.Session
         self.session = requests.Session()
 
+        # --- Bearer-token auth (v2.1.0 servers require it) ---
+        # Scripts launched BY the plugin receive OBSIDIAN_BRIDGE_TOKEN
+        # automatically; external processes can read the token from the
+        # plugin settings and export it themselves.
+        self.auth_token: str | None = os.environ.get("OBSIDIAN_BRIDGE_TOKEN")
+        if self.auth_token:
+            self.session.headers["Authorization"] = f"Bearer {self.auth_token}"
+        else:
+            print(
+                "WARNING: OBSIDIAN_BRIDGE_TOKEN is not set. Recent plugin "
+                "versions require 'Authorization: Bearer <token>' on every "
+                "request (401 otherwise). Copy the token from the plugin "
+                "settings if the connection test fails.",
+                file=sys.stderr,
+            )
+
+        # --- Invocation arguments (URI obsidian://?args=… or MCP tools) ---
+        try:
+            raw_args = os.environ.get("OBSIDIAN_SCRIPT_ARGS", "")
+            parsed = json.loads(raw_args) if raw_args else {}
+            self.script_args: dict[str, Any] = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            self.script_args = {}
+
         # --- Execution mode (normal or discovery) ---
         self._execution_mode = os.environ.get("OBSIDIAN_BRIDGE_MODE", "normal")
         if self._execution_mode == "discovery":
@@ -111,7 +136,9 @@ class ObsidianPluginDevPythonToJS(
         """Delegate to the module-level transport function.
 
         This is the single method that all mixins call to communicate
-        with the Obsidian plugin.
+        with the Obsidian plugin. Every request is tagged with this
+        script's relative path (when known) for audit trails and
+        permission enforcement.
         """
         return send_receive(
             self.session,
@@ -120,4 +147,5 @@ class ObsidianPluginDevPythonToJS(
             payload,
             timeout if timeout is not None else self.request_timeout,
             execution_mode=self._execution_mode,
+            source_script=self._script_relative_path_for_api,
         )

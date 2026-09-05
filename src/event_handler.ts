@@ -1,5 +1,15 @@
 // --- src/event_handler.ts ---
 // Handles registration for and triggering of Obsidian events for Python scripts.
+//
+// v2.1.0 additions over the original design:
+//   • Per-event DEBOUNCING — bursts of `vault-modify` / `metadata-changed`
+//     collapse into a single spawn (configurable via settings.eventDebounceMs,
+//     defaults from DEFAULT_EVENT_DEBOUNCE_MS).
+//   • An in-memory event QUEUE feeding the `wait_for_event` long-poll action
+//     so a long-lived Python daemon can consume events push-style without
+//     being re-spawned per occurrence.
+//   • PERSISTED listener registrations — listeners survive Obsidian restarts;
+//     scripts no longer need to re-register themselves on every boot.
 
 import { TFile, MarkdownView } from 'obsidian';
 import * as fs from 'fs';
@@ -8,6 +18,40 @@ import { spawn } from 'child_process';
 import type ObsidianPythonBridge from './main'; // Import the main plugin type
 import { getScriptsFolderPath } from './python_executor'; // Import helper
 import { buildPythonEnv, buildPythonArgs } from './python_env'; // DRY env construction
+import { DebounceMap } from './utils/debounce';
+import {
+  DEFAULT_EVENT_DEBOUNCE_MS,
+  EVENT_QUEUE_MAX_PER_SCRIPT,
+  FALLBACK_EVENT_DEBOUNCE_MS,
+} from './constants';
+import type { EventEnvelope } from './types';
+
+/**
+ * Resolves the effective debounce window (ms) for an event:
+ * user override > built-in default > fallback (0 = immediate).
+ */
+export function resolveDebounceMs(
+  plugin: ObsidianPythonBridge,
+  eventName: string
+): number {
+  const override = plugin.settings.eventDebounceMs?.[eventName];
+  if (typeof override === 'number' && override >= 0) return override;
+  return DEFAULT_EVENT_DEBOUNCE_MS[eventName] ?? FALLBACK_EVENT_DEBOUNCE_MS;
+}
+
+/** Shared debouncer instance (one bucket per event name). */
+let globalDebouncer: DebounceMap | null = null;
+
+function getDebouncer(): DebounceMap {
+  if (!globalDebouncer)
+    globalDebouncer = new DebounceMap(FALLBACK_EVENT_DEBOUNCE_MS);
+  return globalDebouncer;
+}
+
+/** Clears every pending debounced trigger (called on unload). */
+export function clearEventDebouncers(): void {
+  globalDebouncer?.clearAll();
+}
 
 /**
  * Registers internal listeners for Obsidian events that can trigger Python scripts.
@@ -70,16 +114,12 @@ export function registerObsidianEventListeners(
     })
   );
 
-  // Add more listeners here as needed (e.g., file-menu, editor-menu)
-
   plugin.logInfo('Obsidian event listeners registered.');
 }
 
 /**
- * Triggers the execution of Python scripts listening to a specific event.
- * @param plugin The ObsidianPythonBridge plugin instance.
- * @param eventName The name of the event being triggered.
- * @param payload Data associated with the event, must be JSON serializable.
+ * Entry point fired by raw Obsidian events. Applies the per-event debounce
+ * window, then dispatches to all listening scripts exactly once.
  */
 export function triggerEvent(
   plugin: ObsidianPythonBridge,
@@ -88,9 +128,21 @@ export function triggerEvent(
 ): void {
   const listeningScripts = plugin.eventListeners.get(eventName);
   if (!listeningScripts || listeningScripts.size === 0) {
-    // plugin.logDebug(`No scripts listening for event: ${eventName}`); // Can be noisy
-    return;
+    return; // Nothing listens — skip silently (this path can be very hot)
   }
+
+  getDebouncer().schedule(eventName, () => {
+    void dispatchToListeners(plugin, eventName, payload);
+  });
+}
+
+async function dispatchToListeners(
+  plugin: ObsidianPythonBridge,
+  eventName: string,
+  payload: unknown
+): Promise<void> {
+  const listeningScripts = plugin.eventListeners.get(eventName);
+  if (!listeningScripts || listeningScripts.size === 0) return;
 
   plugin.logInfo(
     `Event triggered: ${eventName}. Notifying ${listeningScripts.size} script(s). Payload:`,
@@ -116,8 +168,18 @@ export function triggerEvent(
     return;
   }
 
+  const payloadObject =
+    payload && typeof payload === 'object'
+      ? (payload as Record<string, unknown>)
+      : {};
+
   listeningScripts.forEach((relativePath) => {
     const absolutePath = path.join(scriptsFolder, relativePath);
+
+    // Queue for wait_for_event long-pollers FIRST so a fast consumer never
+    // races against process startup.
+    enqueueEvent(plugin, relativePath, eventName, payloadObject);
+
     // Check if script still exists and is active before running
     if (plugin.settings.scriptActivationStatus[relativePath] !== false) {
       try {
@@ -151,6 +213,126 @@ export function triggerEvent(
     }
   });
 }
+
+// ---------------------------------------------------------------------------
+// Long-poll event queue (wait_for_event)
+// ---------------------------------------------------------------------------
+
+/** Appends an envelope to a script's queue, respecting the per-script cap. */
+export function enqueueEvent(
+  plugin: ObsidianPythonBridge,
+  scriptRelativePath: string,
+  eventName: string,
+  payload: Record<string, unknown>
+): void {
+  let queue = plugin.eventQueue.get(scriptRelativePath);
+  if (!queue) {
+    queue = [];
+    plugin.eventQueue.set(scriptRelativePath, queue);
+  }
+  queue.push({
+    eventName,
+    payload,
+    timestamp: new Date().toISOString(),
+  });
+  while (queue.length > EVENT_QUEUE_MAX_PER_SCRIPT) {
+    queue.shift(); // Drop oldest when overflowing
+  }
+}
+
+/**
+ * Pops the next queued event for a script, or null when empty.
+ * When `eventNameFilter` is provided, only envelopes for that event match —
+ * other events stay queued for later consumption.
+ */
+export function dequeueEvent(
+  plugin: ObsidianPythonBridge,
+  scriptRelativePath: string,
+  eventNameFilter?: string | null
+): EventEnvelope | null {
+  const queue = plugin.eventQueue.get(scriptRelativePath);
+  if (!queue || queue.length === 0) return null;
+  if (!eventNameFilter) return queue.shift() ?? null;
+  const idx = queue.findIndex(
+    (envelope) => envelope.eventName === eventNameFilter
+  );
+  if (idx < 0) return null;
+  const [matched] = queue.splice(idx, 1);
+  return matched ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Listener persistence (survives restarts)
+// ---------------------------------------------------------------------------
+
+/** Adds a listener to the runtime map AND persists it into settings. */
+export function addListenerPersisted(
+  plugin: ObsidianPythonBridge,
+  eventName: string,
+  scriptPath: string
+): void {
+  if (!plugin.eventListeners.has(eventName)) {
+    plugin.eventListeners.set(eventName, new Set());
+  }
+  plugin.eventListeners.get(eventName)?.add(scriptPath);
+
+  const persisted = plugin.settings.registeredListeners;
+  const list = persisted[eventName] ?? [];
+  if (!list.includes(scriptPath)) list.push(scriptPath);
+  persisted[eventName] = list;
+  void plugin.saveData(plugin.settings);
+}
+
+/** Removes a listener from both the runtime map and persisted settings. */
+export function removeListenerPersisted(
+  plugin: ObsidianPythonBridge,
+  eventName: string,
+  scriptPath: string
+): void {
+  removeListener(plugin, eventName, scriptPath);
+
+  const persisted = plugin.settings.registeredListeners;
+  const list = persisted[eventName];
+  if (!list) return;
+  const idx = list.indexOf(scriptPath);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+    if (list.length === 0) delete persisted[eventName];
+    void plugin.saveData(plugin.settings);
+  }
+}
+
+/**
+ * Rebuilds the runtime listener map from persisted settings.
+ * Called during onload so scripts keep working across restarts WITHOUT
+ * having to re-register themselves (fixes the old silent-loss footgun).
+ */
+export function restoreRegisteredListeners(plugin: ObsidianPythonBridge): void {
+  const persisted = plugin.settings.registeredListeners || {};
+  let restored = 0;
+  for (const [eventName, scriptPaths] of Object.entries(persisted)) {
+    if (!Array.isArray(scriptPaths)) continue;
+    for (const scriptPath of scriptPaths) {
+      if (typeof scriptPath !== 'string' || !scriptPath) continue;
+      if (!plugin.eventListeners.has(eventName)) {
+        plugin.eventListeners.set(eventName, new Set());
+      }
+      plugin.eventListeners.get(eventName)?.add(scriptPath);
+      restored++;
+    }
+  }
+  if (restored > 0) {
+    plugin.logInfo(
+      `Restored ${restored} persisted event listener(s) across ${
+        Object.keys(persisted).length
+      } event(s).`
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Script execution for events (unchanged behavior, env vars + logging)
+// ---------------------------------------------------------------------------
 
 /**
  * Executes a Python script specifically for an event trigger, adding event env vars.
@@ -196,11 +378,15 @@ async function runPythonScriptForEvent(
     plugin.settings.disablePyCache
   );
 
+  // Optional kill-switch for runaway event handlers
+  const timeoutSec = plugin.settings.scriptExecutionTimeout || 0;
+
   try {
     await new Promise<void>((resolve, reject) => {
       const pythonProcess = spawn(pythonCmd, fullArgs, {
         env, // Use the correctly defined env
         cwd: scriptDir, // Set CWD
+        ...(timeoutSec > 0 ? { timeout: timeoutSec * 1000 } : {}),
       });
 
       let stderrOutput = '';
@@ -221,7 +407,14 @@ async function runPythonScriptForEvent(
         reject(error);
       });
 
-      pythonProcess.on('close', (code) => {
+      pythonProcess.on('close', (code, signal) => {
+        if (signal === 'SIGTERM' && timeoutSec > 0) {
+          plugin.logError(
+            `Event script ${scriptRelativePath} timed out after ${timeoutSec}s for event ${eventName}.`
+          );
+          reject(new Error(`Event script timed out after ${timeoutSec}s`));
+          return;
+        }
         if (code !== 0 && code !== null) {
           plugin.logError(
             `Event script ${scriptRelativePath} failed for event ${eventName} with exit code ${code}.`

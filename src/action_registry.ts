@@ -41,7 +41,21 @@ import {
   getBacklinks,
   modifyNoteContentByRelativePath,
 } from './obsidian_api';
-import { removeListener } from './event_handler';
+import {
+  addListenerPersisted,
+  removeListenerPersisted,
+  dequeueEvent,
+} from './event_handler';
+import { EVENT_WAIT_MAX_MS, EVENT_WAIT_POLL_MS } from './constants';
+import { appendToNote, prependToNote } from './api/note-append-prepend';
+import { searchNotes } from './api/search-notes';
+import {
+  setFrontmatterKey,
+  deleteFrontmatterKey,
+} from './api/frontmatter-keys';
+import { replaceInSection } from './api/replace-section';
+import { getSecretValue } from './secrets';
+import type { EventEnvelope, PermissionCategory } from './types';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -61,6 +75,81 @@ export type ActionExecutor = (
 export interface ActionDefinition {
   validate?: PayloadValidator;
   execute: ActionExecutor;
+}
+
+// ---------------------------------------------------------------------------
+// Permission model (F5-lite)
+// ---------------------------------------------------------------------------
+
+/**
+ * Permission categories required by each action, consulted by the dispatcher
+ * when `settings.enforceScriptPermissions` is enabled. Actions absent from
+ * this map are considered unclassified and never blocked.
+ */
+const ACTION_PERMISSIONS: Record<string, PermissionCategory[]> = {
+  // Vault reads
+  get_all_note_paths: ['vault.read'],
+  get_active_note_content: ['vault.read'],
+  get_active_note_relative_path: ['vault.read'],
+  get_active_note_absolute_path: ['vault.read'],
+  get_active_note_title: ['vault.read'],
+  get_current_vault_absolute_path: ['vault.read'],
+  get_active_note_frontmatter: ['vault.read'],
+  get_note_content: ['vault.read'],
+  get_note_frontmatter: ['vault.read'],
+  get_links: ['vault.read'],
+  get_backlinks: ['vault.read'],
+  get_all_tags: ['vault.read'],
+  get_vault_name: ['vault.read'],
+  get_obsidian_language: ['vault.read'],
+  list_folder: ['vault.read'],
+  check_path_exists: ['vault.read'],
+  get_script_settings: ['vault.read'],
+  get_theme_mode: ['vault.read'],
+  // Vault writes
+  modify_note_content: ['vault.write'],
+  modify_note_content_by_path: ['vault.write'],
+  create_note: ['vault.write'],
+  delete_path: ['vault.write'],
+  rename_path: ['vault.write'],
+  create_folder: ['vault.write'],
+  append_to_note: ['vault.write'],
+  prepend_to_note: ['vault.write'],
+  set_frontmatter_key: ['vault.write'],
+  delete_frontmatter_key: ['vault.write'],
+  replace_in_section: ['vault.write'],
+  // Editor
+  get_selected_text: ['vault.read'],
+  get_editor_context: ['vault.read'],
+  get_line: ['vault.read'],
+  replace_selected_text: ['vault.write'],
+  set_cursor: ['vault.write'],
+  set_line: ['vault.write'],
+  replace_range: ['vault.write'],
+  scroll_into_view: ['ui'],
+  // Search
+  search_notes: ['search'],
+  // UI
+  show_notification: ['ui'],
+  request_user_input: ['ui'],
+  request_user_choice: ['ui'],
+  request_user_form: ['ui'],
+  open_note: ['ui'],
+  toggle_theme: ['ui'],
+  // Events
+  register_event_listener: ['events'],
+  unregister_event_listener: ['events'],
+  wait_for_event: ['events'],
+  // System
+  run_obsidian_command: ['system'],
+};
+
+/**
+ * Returns the permission categories an action requires ([] when the action
+ * is unknown or unclassified — unknown actions are rejected earlier anyway).
+ */
+export function requiredPermissionsFor(action: string): PermissionCategory[] {
+  return ACTION_PERMISSIONS[action] ?? [];
 }
 
 // ---------------------------------------------------------------------------
@@ -511,15 +600,22 @@ export const actionRegistry: Record<string, ActionDefinition> = {
       const storedValues =
         plugin.settings.scriptSettingsValues[relativePath] || {};
 
-      // Merge: stored value wins, fallback to definition default
+      // Merge: stored value wins, fallback to definition default.
+      // "secret" settings bypass data.json entirely — their value lives in
+      // the vault-scoped secret store and is injected here at read time.
       const finalValues: Record<string, string | number | boolean> = {};
       for (const def of definitions) {
-        finalValues[def.key] = Object.prototype.hasOwnProperty.call(
-          storedValues,
-          def.key
-        )
-          ? storedValues[def.key]
-          : def.default;
+        if (def.type === 'secret') {
+          finalValues[def.key] =
+            getSecretValue(plugin, relativePath, def.key) ?? '';
+        } else {
+          finalValues[def.key] = Object.prototype.hasOwnProperty.call(
+            storedValues,
+            def.key
+          )
+            ? storedValues[def.key]
+            : def.default;
+        }
       }
       return finalValues;
     },
@@ -540,10 +636,8 @@ export const actionRegistry: Record<string, ActionDefinition> = {
     execute: async (plugin, payload) => {
       const eventName = payload.eventName as string;
       const scriptPath = payload.scriptPath as string;
-      if (!plugin.eventListeners.has(eventName)) {
-        plugin.eventListeners.set(eventName, new Set());
-      }
-      plugin.eventListeners.get(eventName)?.add(scriptPath);
+      // Persisted registration (B8 fix): listeners survive Obsidian restarts.
+      addListenerPersisted(plugin, eventName, scriptPath);
       plugin.logInfo(
         `Script '${scriptPath}' registered for event '${eventName}'. Current listeners:`,
         plugin.eventListeners.get(eventName)
@@ -563,11 +657,237 @@ export const actionRegistry: Record<string, ActionDefinition> = {
     execute: async (plugin, payload) => {
       const eventName = payload.eventName as string;
       const scriptPath = payload.scriptPath as string;
-      removeListener(plugin, eventName, scriptPath);
+      removeListenerPersisted(plugin, eventName, scriptPath);
       plugin.logInfo(
         `Script '${scriptPath}' unregistered from event '${eventName}'.`
       );
       return null;
+    },
+  },
+
+  // =========================================================================
+  // Long-poll event consumption (daemon-friendly)
+  // =========================================================================
+
+  wait_for_event: {
+    validate: (p) => {
+      if (typeof p.scriptPath !== 'string' || !p.scriptPath)
+        return "Invalid payload: 'scriptPath' (string) required — identifies whose event queue to read.";
+      if (
+        p.event_name !== undefined &&
+        (typeof p.event_name !== 'string' || !p.event_name)
+      )
+        return "Invalid payload: 'event_name' must be a non-empty string if provided.";
+      if (
+        p.timeout_ms !== undefined &&
+        (typeof p.timeout_ms !== 'number' || p.timeout_ms < 0)
+      )
+        return "Invalid payload: 'timeout_ms' must be a non-negative number if provided.";
+      return null;
+    },
+    execute: async (plugin, payload) => {
+      const scriptPath = payload.scriptPath as string;
+      const eventNameFilter =
+        typeof payload.event_name === 'string' ? payload.event_name : null;
+      const requested =
+        typeof payload.timeout_ms === 'number'
+          ? payload.timeout_ms
+          : EVENT_WAIT_MAX_MS;
+      const timeoutMs = Math.min(Math.max(requested, 100), EVENT_WAIT_MAX_MS);
+      const deadline = Date.now() + timeoutMs;
+
+      // Long-poll: check immediately, then on a fixed interval until the
+      // deadline. The plugin-side queue is capped (EVENT_QUEUE_MAX_PER_SCRIPT)
+      // so a slow consumer drops the OLDEST events rather than growing
+      // without bound.
+      while (Date.now() < deadline) {
+        const envelope: EventEnvelope | null = dequeueEvent(
+          plugin,
+          scriptPath,
+          eventNameFilter
+        );
+        if (envelope) return envelope;
+        await new Promise((resolve) => setTimeout(resolve, EVENT_WAIT_POLL_MS));
+      }
+      throw new Error(
+        `Event wait timed out after ${timeoutMs}ms${eventNameFilter ? ` for event '${eventNameFilter}'` : ''}.`
+      );
+    },
+  },
+
+  // =========================================================================
+  // Surgical note writes
+  // =========================================================================
+
+  append_to_note: {
+    validate: requireStrings('path', 'content'),
+    execute: async (plugin, payload) => {
+      await appendToNote(
+        plugin,
+        payload.path as string,
+        payload.content as string
+      );
+      return null;
+    },
+  },
+
+  prepend_to_note: {
+    validate: requireStrings('path', 'content'),
+    execute: async (plugin, payload) => {
+      await prependToNote(
+        plugin,
+        payload.path as string,
+        payload.content as string
+      );
+      return null;
+    },
+  },
+
+  replace_in_section: {
+    validate: (p) => {
+      if (typeof p.path !== 'string' || !p.path)
+        return "Invalid payload: 'path' (non-empty string) required.";
+      if (typeof p.heading !== 'string' || !p.heading.trim())
+        return "Invalid payload: 'heading' (non-empty string) required.";
+      if (typeof p.find_text !== 'string' || !p.find_text)
+        return "Invalid payload: 'find_text' (non-empty string) required.";
+      if (typeof p.replace_text !== 'string')
+        return "Invalid payload: 'replace_text' (string) required.";
+      return null;
+    },
+    execute: async (plugin, payload) => {
+      await replaceInSection(
+        plugin,
+        payload.path as string,
+        payload.heading as string,
+        payload.find_text as string,
+        payload.replace_text as string
+      );
+      return null;
+    },
+  },
+
+  // =========================================================================
+  // Search
+  // =========================================================================
+
+  search_notes: {
+    validate: (p) => {
+      if (typeof p.query !== 'string' || !p.query.trim())
+        return "Invalid payload: 'query' (non-empty string) required.";
+      if (
+        p.case_sensitive !== undefined &&
+        typeof p.case_sensitive !== 'boolean'
+      )
+        return "Invalid payload: 'case_sensitive' must be a boolean if provided.";
+      if (p.limit !== undefined && typeof p.limit !== 'number')
+        return "Invalid payload: 'limit' must be a number if provided.";
+      return null;
+    },
+    execute: async (plugin, payload) => {
+      return searchNotes(
+        plugin,
+        payload.query as string,
+        payload.case_sensitive === true,
+        typeof payload.limit === 'number' ? payload.limit : 100
+      );
+    },
+  },
+
+  // =========================================================================
+  // Granular frontmatter
+  // =========================================================================
+
+  set_frontmatter_key: {
+    validate: (p) => {
+      if (typeof p.path !== 'string' || !p.path)
+        return "Invalid payload: 'path' (non-empty string) required.";
+      if (typeof p.key !== 'string' || !p.key.trim())
+        return "Invalid payload: 'key' (non-empty string) required.";
+      return null;
+    },
+    execute: async (plugin, payload) => {
+      await setFrontmatterKey(
+        plugin,
+        payload.path as string,
+        payload.key as string,
+        payload.value
+      );
+      return null;
+    },
+  },
+
+  delete_frontmatter_key: {
+    validate: requireStrings('path', 'key'),
+    execute: async (plugin, payload) => {
+      await deleteFrontmatterKey(
+        plugin,
+        payload.path as string,
+        payload.key as string
+      );
+      return null;
+    },
+  },
+
+  // =========================================================================
+  // Rich prompts
+  // =========================================================================
+
+  request_user_choice: {
+    validate: (p) => {
+      if (typeof p.scriptName !== 'string' || !p.scriptName)
+        return "Invalid payload: 'scriptName' (non-empty string) required.";
+      if (typeof p.message !== 'string' || !p.message)
+        return "Invalid payload: 'message' (non-empty string) required.";
+      if (
+        !Array.isArray(p.options) ||
+        p.options.length === 0 ||
+        !p.options.every((o: unknown) => typeof o === 'string')
+      )
+        return "Invalid payload: 'options' (non-empty array of strings) required.";
+      if (p.multi !== undefined && typeof p.multi !== 'boolean')
+        return "Invalid payload: 'multi' must be a boolean if provided.";
+      return null;
+    },
+    execute: async (plugin, payload) => {
+      const result = await plugin.requestUserChoice(
+        payload.scriptName as string,
+        payload.message as string,
+        payload.options as string[],
+        payload.multi === true
+      );
+      if (result === null) throw new Error('User cancelled the choice prompt.');
+      return result;
+    },
+  },
+
+  request_user_form: {
+    validate: (p) => {
+      if (typeof p.scriptName !== 'string' || !p.scriptName)
+        return "Invalid payload: 'scriptName' (non-empty string) required.";
+      if (
+        !Array.isArray(p.fields) ||
+        p.fields.length === 0 ||
+        !p.fields.every(
+          (f: unknown) =>
+            typeof f === 'object' &&
+            f !== null &&
+            typeof (f as Record<string, unknown>).key === 'string'
+        )
+      )
+        return "Invalid payload: 'fields' (non-empty array of {key, type, label, …} objects) required.";
+      if (p.title !== undefined && typeof p.title !== 'string')
+        return "Invalid payload: 'title' must be a string if provided.";
+      return null;
+    },
+    execute: async (plugin, payload) => {
+      const result = await plugin.requestUserForm(
+        payload.scriptName as string,
+        typeof payload.title === 'string' ? payload.title : '',
+        payload.fields as Record<string, unknown>[]
+      );
+      if (result === null) throw new Error('User cancelled the form.');
+      return result;
     },
   },
 

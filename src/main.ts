@@ -8,27 +8,49 @@ import {
 } from 'obsidian';
 import * as http from 'http';
 import * as path from 'path';
+import * as fs from 'fs';
 import { AddressInfo } from 'net';
+import { randomBytes } from 'crypto';
 
 // Import types and constants
-import { PythonBridgeSettings, JsonResponse, JsonRequest } from './types'; // Keep if needed directly in main, otherwise remove
-import { DEFAULT_PORT } from './constants'; // Keep if needed directly in main, otherwise remove
+import {
+  PythonBridgeSettings,
+  JsonResponse,
+  JsonRequest,
+  EventEnvelope,
+} from './types';
+import {
+  DEFAULT_PORT,
+  instancesRegistryPath,
+  MAX_BODY_BYTES,
+  MCP_ROUTE,
+  TOKEN_BYTES,
+} from './constants';
 
 // Import functions from new modules
-import { checkPythonEnvironment } from './environment_checker'; // Keep if used directly, e.g., in catch blocks
+import { checkPythonEnvironment } from './environment_checker';
 import {
   getScriptsFolderPath,
   updateAndSyncCommands,
   runAutoStartScripts,
   chooseAndRunPythonScript,
   runAllPythonScripts,
-} from './python_executor'; // Keep for direct calls if any, or remove // Keep for command callback // Keep for command callback
-import { registerObsidianEventListeners } from './event_handler'; // Keep if used directly, otherwise remove
+} from './python_executor';
+import {
+  registerObsidianEventListeners,
+  restoreRegisteredListeners,
+  clearEventDebouncers,
+} from './event_handler';
 import { dispatchAction } from './action_handler';
+import { handleMcpRequest } from './mcp_server';
+import { registerUriProtocolHandler } from './uri_handler';
+import { verifyAuth } from './utils/auth';
 
 // Import UI components
 import PythonBridgeSettingTab from './PythonBridgeSettingTab';
 import UserInputModal from './UserInputModal';
+import UserChoiceModal from './UserChoiceModal';
+import UserFormModal from './UserFormModal';
 import { loadTranslations, t } from './lang/translations';
 // ScriptSelectionModal is likely used only within python_executor now
 
@@ -50,6 +72,15 @@ const DEFAULT_SETTINGS: PythonBridgeSettings = {
     maxLogFileSize: 10485760, // 10MB in bytes
     maxLogFiles: 5,
   },
+  // --- v2.1.0 additions ---
+  authToken: '', // Generated on first load; empty = auth disabled (legacy)
+  eventDebounceMs: {}, // Per-event overrides merged over DEFAULT_EVENT_DEBOUNCE_MS
+  registeredListeners: {}, // Persisted event-listener registrations
+  settingsDiscoveryMode: 'ast', // Safe AST parsing by default (never executes scripts)
+  allowUriTriggers: false, // obsidian://python-bridge?run=… opt-in
+  scriptPermissions: {}, // Parsed `# obsidian-permissions:` declarations
+  enforceScriptPermissions: false, // Advisory by default for backward compat
+  scriptExecutionTimeout: 0, // Seconds; 0 = unlimited
 };
 
 // --- Main Plugin Class ---
@@ -61,9 +92,16 @@ export default class ObsidianPythonBridge extends Plugin {
   dynamicScriptCommands: Map<string, Command> = new Map(); // Managed by python_executor
   eventListeners: Map<string, Set<string>> = new Map(); // Managed by event_handler
   pluginDirAbsPath: string | null = null; // Absolute path to the plugin's directory
+  /**
+   * Queued events per waiting script (wait_for_event long-polling).
+   * Key = script relative path. Lets a long-lived Python daemon consume
+   * events via push-style polling instead of being re-spawned per event.
+   */
+  eventQueue: Map<string, EventEnvelope[]> = new Map();
+  /** MCP session id issued on initialize (stateless server — advisory). */
+  mcpSessionId: string | null = null;
 
   // --- Logging Helpers ---
-  // (Keep these methods as they are used by other modules via the plugin instance)
   logDebug(message: string, ...optionalParams: unknown[]) {
     console.debug(
       `plugin:obsidian-python-bridge:DEBUG: ${message}`,
@@ -71,7 +109,7 @@ export default class ObsidianPythonBridge extends Plugin {
     );
   }
   logInfo(message: string, ...optionalParams: unknown[]) {
-    console.warn(
+    console.info(
       `plugin:obsidian-python-bridge:INFO: ${message}`,
       ...optionalParams
     );
@@ -93,8 +131,11 @@ export default class ObsidianPythonBridge extends Plugin {
   async onload() {
     this.logInfo('Loading Obsidian Python Bridge plugin...');
     await this.loadSettings();
+    await this.ensureAuthToken(); // Generate bearer token on first run
     await this.validateScriptsFolderPathSetting(); // Validate startup folder path setting
     loadTranslations(this); // Load translations
+    restoreRegisteredListeners(this); // Re-arm persisted event listeners (B8 fix)
+    registerUriProtocolHandler(this); // obsidian://python-bridge?run=… (gated by setting)
     this.initialHttpPort = this.settings.httpPort; // Store initial port
 
     // --- Determine plugin absolute path *BEFORE* settings discovery ---
@@ -134,11 +175,10 @@ export default class ObsidianPythonBridge extends Plugin {
     const envCheckOk = await checkPythonEnvironment(this);
     if (envCheckOk) {
       this.startHttpServer(); // Start server only if Python env is okay
-
+      this.writeInstanceRegistry(); // Advertise port/vault for multi-vault discovery
       // Discover script settings and sync commands using the dedicated module
       // This now runs *after* pluginDirAbsPath is potentially determined
-      // const scriptsFolder = getScriptsFolderPath(this.plugin); // Re-check after potential validation
-      const scriptsFolder = getScriptsFolderPath(this); // Pass 'this' (the plugin instance) directly
+      const scriptsFolder = getScriptsFolderPath(this);
       if (scriptsFolder && this.pythonExecutable) {
         // Run discovery and command sync asynchronously
         void updateAndSyncCommands(this, scriptsFolder)
@@ -179,7 +219,79 @@ export default class ObsidianPythonBridge extends Plugin {
     this.logInfo('Unloading Obsidian Python Bridge plugin...');
     this.stopHttpServer(); // Ensure server is stopped on unload
     this.eventListeners.clear(); // Clear listeners map
+    this.eventQueue.clear(); // Drop any pending long-poll events
+    clearEventDebouncers(); // Cancel any pending debounced event dispatches
+    this.removeInstanceRegistry();
     this.logInfo('Obsidian Python Bridge plugin unloaded.');
+  }
+
+  // --- Auth Token Management ---
+  /**
+   * Guarantees a bearer token exists. Tokens are generated once with CSPRNG
+   * entropy and stored in data.json; spawned scripts receive it through the
+   * OBSIDIAN_BRIDGE_TOKEN environment variable so they authenticate
+   * transparently.
+   */
+  async ensureAuthToken(): Promise<void> {
+    if (this.settings.authToken && this.settings.authToken.length >= 32) return;
+    this.settings.authToken = randomBytes(TOKEN_BYTES).toString('hex');
+    await this.saveData(this.settings);
+    this.logInfo(
+      'Generated new bearer token for the bridge HTTP server (auth ENABLED).'
+    );
+  }
+
+  /** Regenerates the token on demand (settings tab button). */
+  async regenerateAuthToken(): Promise<void> {
+    this.settings.authToken = randomBytes(TOKEN_BYTES).toString('hex');
+    await this.saveSettings();
+    this.logInfo('Bearer token regenerated by user request.');
+  }
+
+  // --- Multi-vault Instance Registry ---
+  /**
+   * Writes ~/.obsidian-python-bridge/instances.json advertising this running
+   * instance (port + vault path). External Python processes read it to
+   * discover every active vault without hardcoded ports.
+   */
+  writeInstanceRegistry(): void {
+    try {
+      const vaultPath = this.getCurrentVaultAbsolutePath() || 'unknown';
+      const registryFile = instancesRegistryPath();
+      let registry: Record<string, Record<string, string>> = {};
+      if (fs.existsSync(registryFile)) {
+        try {
+          registry = JSON.parse(fs.readFileSync(registryFile, 'utf8'));
+        } catch {
+          registry = {}; // Corrupt file → start fresh
+        }
+      }
+      registry[String(this.initialHttpPort)] = {
+        vaultPath,
+        vaultName: this.app.vault.getName(),
+        updated: new Date().toISOString(),
+      };
+      fs.mkdirSync(path.dirname(registryFile), { recursive: true });
+      fs.writeFileSync(registryFile, JSON.stringify(registry, null, 2), 'utf8');
+      this.logDebug(`Instance registry updated: ${registryFile}`);
+    } catch (error) {
+      this.logWarn('Could not update multi-vault instance registry:', error);
+    }
+  }
+
+  /** Removes this instance's entry from the shared registry. */
+  removeInstanceRegistry(): void {
+    try {
+      const registryFile = instancesRegistryPath();
+      if (!fs.existsSync(registryFile)) return;
+      const registry: Record<string, unknown> = JSON.parse(
+        fs.readFileSync(registryFile, 'utf8')
+      );
+      delete registry[String(this.initialHttpPort)];
+      fs.writeFileSync(registryFile, JSON.stringify(registry, null, 2), 'utf8');
+    } catch (error) {
+      this.logDebug('Could not clean instance registry:', error);
+    }
   }
 
   // --- Settings Management ---
@@ -199,6 +311,20 @@ export default class ObsidianPythonBridge extends Plugin {
       this.settings.scriptAutoStartStatus || {};
     this.settings.scriptAutoStartDelay =
       this.settings.scriptAutoStartDelay || {};
+    // --- v2.1.0 field defaults ---
+    this.settings.authToken = this.settings.authToken ?? '';
+    this.settings.eventDebounceMs = this.settings.eventDebounceMs || {};
+    this.settings.registeredListeners = this.settings.registeredListeners || {};
+    this.settings.settingsDiscoveryMode =
+      this.settings.settingsDiscoveryMode === 'exec' ? 'exec' : 'ast';
+    this.settings.allowUriTriggers = this.settings.allowUriTriggers ?? false;
+    this.settings.scriptPermissions = this.settings.scriptPermissions || {};
+    this.settings.enforceScriptPermissions =
+      this.settings.enforceScriptPermissions ?? false;
+    this.settings.scriptExecutionTimeout =
+      typeof this.settings.scriptExecutionTimeout === 'number'
+        ? this.settings.scriptExecutionTimeout
+        : 0;
     // Validate loaded port
     if (
       typeof this.settings.httpPort !== 'number' ||
@@ -351,25 +477,45 @@ export default class ObsidianPythonBridge extends Plugin {
         this.logDebug(
           `HTTP Request received: ${method} ${url} from ${remoteAddress}`
         );
-        // Basic validation (POST, root path, localhost)
+        // Basic validation (POST, known path, localhost)
+        const isMcpRoute = url === MCP_ROUTE;
         if (
-          url !== '/' ||
+          (!isMcpRoute && url !== '/') ||
           method !== 'POST' ||
           !['127.0.0.1', '::1', 'localhost'].includes(remoteAddress)
         ) {
           this.logWarn(
             `Ignoring request: Invalid method/path/origin (${method} ${url} from ${remoteAddress})`
           );
-          res.writeHead(method !== 'POST' || url !== '/' ? 404 : 403, {
+          res.writeHead(method !== 'POST' ? 405 : 404, {
             'Content-Type': 'application/json',
           });
           res.end(
             JSON.stringify({
               status: 'error',
               error:
-                method !== 'POST' || url !== '/'
-                  ? 'Not Found: Please POST to /'
-                  : 'Forbidden: Access only allowed from localhost',
+                method !== 'POST'
+                  ? 'Method Not Allowed: Please POST'
+                  : 'Not Found: Please POST to / (or /mcp)',
+            })
+          );
+          return;
+        }
+        // --- Bearer-token authentication (G1) ---
+        // Empty configured token = legacy mode (auth disabled) — allowed but
+        // loudly logged once per session by ensureAuthToken/loadSettings.
+        if (
+          !verifyAuth(this.settings.authToken, req.headers['authorization'])
+        ) {
+          this.logWarn(
+            `Rejected unauthorized request (${method} ${url}) from ${remoteAddress}.`
+          );
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              status: 'error',
+              error:
+                'Unauthorized: missing or invalid Authorization header. Send "Authorization: Bearer <token>" (token in plugin settings / OBSIDIAN_BRIDGE_TOKEN env var).',
             })
           );
           return;
@@ -388,19 +534,55 @@ export default class ObsidianPythonBridge extends Plugin {
           );
           return;
         }
-        // Process request body
+        // Process request body (with hard size cap — B11 fix)
         let body = '';
+        let bodyBytes = 0;
+        let oversized = false;
         req.on('data', (chunk) => {
+          if (oversized) return; // Drain remaining chunks until destroyed below
+          bodyBytes += chunk.length;
+          if (bodyBytes > MAX_BODY_BYTES) {
+            oversized = true;
+            this.logWarn(
+              `Request body exceeded ${MAX_BODY_BYTES} bytes from ${remoteAddress}. Rejecting with 413.`
+            );
+            res.writeHead(413, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                status: 'error',
+                error: 'Payload Too Large',
+              })
+            );
+            req.destroy(); // Kill the connection — do not buffer further
+            return;
+          }
           body += chunk.toString();
         });
         req.on('end', () => {
+          if (oversized) return; // Response already sent + connection destroyed
           void (async () => {
-            let request: JsonRequest;
             let response: JsonResponse;
             let statusCode = 200; // Assume success initially
             try {
               this.logDebug(`Attempting to parse JSON request body: ${body}`);
-              request = JSON.parse(body);
+              // --- Route: embedded MCP server ---
+              if (isMcpRoute) {
+                const mcpResult = await handleMcpRequest(this, body, {
+                  protocolVersion: req.headers['mcp-protocol-version'],
+                  mcpMethod: req.headers['mcp-method'],
+                  mcpName: req.headers['mcp-name'],
+                });
+                statusCode = mcpResult.httpStatus;
+                const responseHeaders: http.OutgoingHttpHeaders = {
+                  'Content-Type': 'application/json',
+                };
+                res.writeHead(statusCode, responseHeaders);
+                res.end(mcpResult.body);
+                this.logDebug(`MCP response sent (Status ${statusCode}).`);
+                return;
+              }
+              // --- Regular action API ---
+              const request = JSON.parse(body) as JsonRequest;
               if (
                 !request ||
                 typeof request !== 'object' ||
@@ -497,6 +679,14 @@ export default class ObsidianPythonBridge extends Plugin {
   }
 
   // Keep requestUserInput as it instantiates the Modal
+  /**
+   * Shows a single-field input modal.
+   *
+   * B2 fix: resolves with **null** when the user cancels/closes the modal,
+   * instead of leaving the caller's HTTP request hanging until timeout.
+   * The action registry translates null into a proper "User cancelled" error
+   * response so Python callers fail fast with a clear message.
+   */
   async requestUserInput(
     scriptName: string,
     inputType: string,
@@ -505,23 +695,75 @@ export default class ObsidianPythonBridge extends Plugin {
     minValue?: number,
     maxValue?: number,
     step?: number
-  ): Promise<string | number | boolean> {
+  ): Promise<string | number | boolean | null> {
     return new Promise((resolve) => {
+      let resolved = false;
+      const settle = (value: string | number | boolean | null) => {
+        if (!resolved) {
+          resolved = true;
+          resolve(value);
+        }
+      };
       const modal = new UserInputModal(
         this.app,
         scriptName,
         inputType,
         message,
-        (input) => resolve(input),
+        (input) => settle(input),
         validationRegex,
         minValue,
         maxValue,
         step
       );
-      // Handle modal close/cancel implicitly by not resolving if onSubmit isn't called
       modal.onClose = () => {
-        /* Assume Python side handles timeout/error if no response comes */
+        // Modal dismissed via Esc/close without submitting → cancel cleanly.
+        settle(null);
       };
+      modal.open();
+    });
+  }
+
+  /**
+   * Shows a selection modal (suggester or multi-select checkboxes).
+   * Resolves null on cancel; string[] for multi, string for single.
+   */
+  async requestUserChoice(
+    scriptName: string,
+    message: string,
+    options: string[],
+    multi: boolean
+  ): Promise<string[] | string | null> {
+    return new Promise((resolve) => {
+      const modal = new UserChoiceModal(
+        this.app,
+        scriptName,
+        message,
+        options,
+        multi,
+        (result) => resolve(result)
+      );
+      modal.open();
+    });
+  }
+
+  /**
+   * Shows a multi-field form modal. Field definitions follow the same shape
+   * as ScriptSettingDefinition (key/type/label/default…).
+   * Resolves null on cancel.
+   */
+  async requestUserForm(
+    scriptName: string,
+    title: string,
+    fields: Record<string, unknown>[]
+  ): Promise<Record<string, string | number | boolean> | null> {
+    return new Promise((resolve) => {
+      const modal = new UserFormModal(
+        this.app,
+        scriptName,
+        title,
+        fields,
+        (result) => resolve(result)
+      );
       modal.open();
     });
   }

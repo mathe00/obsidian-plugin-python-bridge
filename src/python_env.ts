@@ -71,6 +71,15 @@ export function buildPythonEnv(
     OBSIDIAN_HTTP_PORT: plugin.initialHttpPort.toString(),
     OBSIDIAN_BRIDGE_ACTIVE: 'true',
     PYTHONPATH: pythonPath,
+    /**
+     * Bearer-token auth (v2.1.0): spawned scripts receive the server's
+     * token transparently, so the Python client can send a proper
+     * `Authorization: Bearer …` header on every API call without any
+     * user configuration.
+     */
+    ...(plugin.settings.authToken
+      ? { OBSIDIAN_BRIDGE_TOKEN: plugin.settings.authToken }
+      : {}),
   };
 
   // --- 3. Optional: discovery mode ---

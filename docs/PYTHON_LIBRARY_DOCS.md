@@ -850,3 +850,145 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"Unexpected Python error during registration: {e}", file=sys.stderr)
 ```
+
+---
+
+## What's New in 2.1.0
+
+### 🔑 Authentication (required)
+
+The bridge HTTP server now requires a bearer token on **every** request.
+
+- Scripts **launched by the plugin** receive it automatically through the
+  `OBSIDIAN_BRIDGE_TOKEN` environment variable — no change needed.
+- Scripts running **outside** the plugin (cron, system shell, another
+  machine reaching your dev box) must export it themselves:
+
+```bash
+export OBSIDIAN_BRIDGE_TOKEN="paste-token-from-plugin-settings"
+python my_script.py
+```
+
+The token is shown (and can be regenerated) in the plugin settings under
+**Security → API bearer token**. Regenerating invalidates the old token
+immediately. A missing token fails with HTTP 401 and a clear message.
+
+### ✂️ Surgical note writes
+
+These actions never rewrite an entire note: the plugin performs atomic
+read-modify-write operations, eliminating the race conditions of
+full-content replacement while a note is open in the editor.
+
+#### `append_to_note(path: str, content: str) -> None`
+
+Appends content to the end of a note (adds a separating newline when needed).
+
+#### `prepend_to_note(path: str, content: str) -> None`
+
+Inserts content right **after the frontmatter block** (or at the very top
+when no frontmatter exists).
+
+#### `replace_in_section(path: str, heading: str, find_text: str, replace_text: str) -> None`
+
+Replaces the first occurrence of `find_text` **inside a single heading
+section** — from the first heading matching `heading` (exact text, without
+leading `#`) down to the next heading of the same or higher level. Raises a
+clear error when the heading or the text is not found.
+
+### 🔎 `search_notes(query: str, case_sensitive: bool = False, limit: int = 100) -> Dict[str, Any]`
+
+Full-text search across every Markdown note. Returns
+`{"matches": [{"path", "line", "text"}], "truncated": bool, "scanned": int}`
+with 1-based line numbers and matching lines trimmed to 200 characters.
+
+### 🏷️ Granular frontmatter keys
+
+#### `set_frontmatter_key(path: str, key: str, value: Any) -> None`
+
+Creates or updates one frontmatter key using Obsidian's official
+`processFrontMatter` API (race-free). Any JSON value type is preserved:
+strings, numbers, booleans, lists and dicts.
+
+#### `delete_frontmatter_key(path: str, key: str) -> None`
+
+Removes one frontmatter key. Raises an error when the key does not exist so
+"already gone" is distinguishable from "wrong key".
+
+### 📟 Rich prompts
+
+#### `request_user_choice(message: str, options: List[str], multi: bool = False, script_name: Optional[str] = None) -> Union[str, List[str]]`
+
+Shows a suggester-style single-choice list, or checkboxes when
+`multi=True`. Cancelling raises `ObsidianCommError` immediately (the plugin
+never leaves the request hanging).
+
+#### `request_form(fields: List[Dict[str, Any]], title: str = "", script_name: Optional[str] = None) -> Dict[str, Any]`
+
+Shows a multi-field form. Fields reuse the `define_settings()` vocabulary:
+
+```python
+values = obsidian.request_form([
+    {"key": "title", "type": "text", "label": "Title", "default": "", "required": True},
+    {"key": "count", "type": "number", "label": "Count", "default": 5, "min": 1, "max": 100},
+    {"key": "mode", "type": "dropdown", "label": "Mode", "default": "fast", "options": ["fast", "safe"]},
+    {"key": "api_key", "type": "secret", "label": "API key", "default": ""},
+])
+```
+
+Supported field types: `text`, `textarea`, `number`, `toggle`, `dropdown`,
+`slider`, `secret` (masked input). Secrets defined in `define_settings()`
+with `type: "secret"` are stored **outside `data.json`** (vault-scoped
+localStorage) and redacted from audit logs.
+
+### 📡 `wait_for_event(event_name: Optional[str] = None, timeout_ms: int = 60000) -> Dict[str, Any]`
+
+Long-poll event consumption for long-lived "daemon" scripts — consume
+events push-style instead of being re-spawned per occurrence:
+
+```python
+obsidian = ObsidianPluginDevPythonToJS()
+obsidian.register_event_listener("vault-modify")
+while True:
+    event = obsidian.wait_for_event(timeout_ms=60000)
+    print(event["eventName"], event["payload"])
+```
+
+Returns `{"eventName": str, "payload": dict, "timestamp": ISO-8601}`. Raises
+`ObsidianCommError` when the wait times out. Registered listeners are now
+**persisted in the plugin settings**, so a daemon can simply re-register at
+startup (idempotent) or rely on the registration surviving Obsidian restarts.
+
+### 🔐 Per-script permission declarations (opt-in)
+
+Scripts may declare the API categories they need in a comment:
+
+```python
+# obsidian-permissions: vault.read search
+```
+
+Categories: `vault.read`, `vault.write`, `search`, `ui`, `events`,
+`system`. Declarations are logged by default; enabling **Security → Enforce
+script permissions** in the plugin settings makes the server reject any
+action outside the declared categories.
+
+### 🔗 URI triggers (opt-in, disabled by default)
+
+With **Security → Allow obsidian:// URI triggers** enabled, external tools
+can launch scripts:
+
+```
+obsidian://python-bridge?run=scripts%2Fdaily-note.py&args=%7B%22mode%22%3A%22fast%22%7D
+```
+
+`run` accepts a vault-relative path, a file name, or an unambiguous name
+without the `.py` extension. `args` (optional) is a JSON object delivered to
+the script via `client.script_args`.
+
+### 🤖 MCP surface (for AI agents)
+
+The plugin embeds a stateless **MCP (Model Context Protocol)** server on the
+same port at the `/mcp` route. Every enabled script that declares settings is
+automatically exposed as an MCP tool (`pyb_script_<name>`), with
+`define_settings()` doubling as the argument schema — point Claude Desktop,
+Cursor or any MCP client at `http://127.0.0.1:<port>/mcp` to drive your
+vault and your scripts directly.

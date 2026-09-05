@@ -399,3 +399,49 @@ class FrontmatterMixin:
                 file=sys.stderr,
             )
             return {"success": False, "error": f"An unexpected error occurred: {e}"}
+
+    # ------------------------------------------------------------------
+    # Granular frontmatter keys (v2.1.0)
+    # ------------------------------------------------------------------
+
+    def set_frontmatter_key(  # type: ignore[misc]
+        self,
+        path: str,
+        key: str,
+        value: Any,
+    ) -> None:
+        """Create or update a single YAML frontmatter key (race-free).
+
+        Uses the plugin's ``processFrontMatter`` API: the note body is
+        preserved and only the frontmatter block is rewritten, so this is
+        safe to run while the note is open in the editor. Any JSON value
+        type is stored (strings, numbers, booleans, lists, dicts).
+
+        Args:
+            path: Vault-relative note path (with ``.md``).
+            key: Frontmatter key name (non-empty).
+            value: Any JSON-serializable value.
+        """
+        if not path:
+            raise ValueError("Path cannot be empty.")
+        if not key or not key.strip():
+            raise ValueError("Key must be a non-empty string.")
+        self._send_receive("set_frontmatter_key", {"path": path, "key": key, "value": value})  # type: ignore[attr-defined]
+        print(f"Frontmatter key '{key}' set on: {path}")
+
+    def delete_frontmatter_key(self, path: str, key: str) -> None:  # type: ignore[misc]
+        """Remove a single YAML frontmatter key.
+
+        Args:
+            path: Vault-relative note path (with ``.md``).
+            key: Frontmatter key to remove.
+
+        Raises:
+            ObsidianCommError: If the key does not exist on the note.
+        """
+        if not path:
+            raise ValueError("Path cannot be empty.")
+        if not key or not key.strip():
+            raise ValueError("Key must be a non-empty string.")
+        self._send_receive("delete_frontmatter_key", {"path": path, "key": key})  # type: ignore[attr-defined]
+        print(f"Frontmatter key '{key}' deleted from: {path}")

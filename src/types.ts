@@ -7,7 +7,18 @@ export type DropdownOption = string | { value: string; display: string };
 // Definition for a single setting discovered from a Python script
 export interface ScriptSettingDefinition {
   key: string;
-  type: 'text' | 'textarea' | 'number' | 'toggle' | 'dropdown' | 'slider';
+  /**
+   * "secret" behaves like text but the value is stored OUTSIDE data.json
+   * (in the app's localStorage-backed secret store) and is redacted in logs.
+   */
+  type:
+    | 'text'
+    | 'textarea'
+    | 'number'
+    | 'toggle'
+    | 'dropdown'
+    | 'slider'
+    | 'secret';
   label: string;
   description: string;
   default: string | number | boolean;
@@ -37,6 +48,46 @@ export interface PythonBridgeSettings {
   /** User-configured auto-start delay (in seconds) for scripts. Key: relative script path, Value: number */
   scriptAutoStartDelay: Record<string, number>;
   autoSetPYTHONPATH: boolean; // Setting to control automatic PYTHONPATH modification
+  /**
+   * Bearer token required on every HTTP request (Authorization header).
+   * Empty string disables auth entirely (legacy mode — NOT recommended).
+   * Generated automatically on first load when missing.
+   */
+  authToken: string;
+  /** Per-event debounce windows in milliseconds. Key = event name. */
+  eventDebounceMs: Record<string, number>;
+  /**
+   * Persisted event-listener registrations so scripts survive Obsidian
+   * restarts without re-registering themselves. Key = event name,
+   * Value = list of script relative paths.
+   */
+  registeredListeners: Record<string, string[]>;
+  /**
+   * How settings definitions are discovered:
+   *  - "ast"  (default): parse define_settings() statically — the script is
+   *    NEVER executed during discovery. Safe by construction.
+   *  - "exec": legacy behavior — runs each enabled script with
+   *    --get-settings-json. Needed only for dynamically-computed settings.
+   */
+  settingsDiscoveryMode: 'ast' | 'exec';
+  /** Allow triggering scripts via obsidian://python-bridge?run=… URIs. */
+  allowUriTriggers: boolean;
+  /**
+   * Declared permission categories per script (parsed from a
+   * `# obsidian-permissions:` comment). Key = relative script path.
+   */
+  scriptPermissions: Record<string, string[]>;
+  /**
+   * When true, an action whose category is not declared by the calling
+   * script is rejected with a permission error. When false (default),
+   * permissions are advisory only (logged, not enforced).
+   */
+  enforceScriptPermissions: boolean;
+  /**
+   * Optional kill-switch for script execution, in seconds. 0 disables.
+   * Applies to manual/auto-start/event runs (not settings discovery).
+   */
+  scriptExecutionTimeout: number;
   /** Audit log settings */
   auditLog: {
     enabled: boolean;
@@ -62,7 +113,39 @@ export interface JsonRequest {
     // Add other potential payload structures here as a union if they become more defined
     [key: string]: unknown; // Allow other arbitrary keys for now
   };
+  /**
+   * Request metadata set by the official Python client:
+   * identifies WHICH script issued this API call. Used for permission
+   * enforcement and meaningful audit trails.
+   */
+  _meta?: {
+    source_script?: string;
+    client_version?: string;
+    [key: string]: unknown;
+  };
 }
+
+/**
+ * A single queued event delivered to a waiting listener via wait_for_event.
+ */
+export interface EventEnvelope {
+  eventName: string;
+  payload: Record<string, unknown>;
+  timestamp: string;
+}
+
+/**
+ * Permission categories an action may require. Scripts declare the ones they
+ * need via `# obsidian-permissions:` comments; the dispatcher checks them
+ * when enforceScriptPermissions is enabled.
+ */
+export type PermissionCategory =
+  | 'vault.read'
+  | 'vault.write'
+  | 'search'
+  | 'ui'
+  | 'events'
+  | 'system';
 
 // Audit log entry structure
 export interface AuditLogEntry {
@@ -75,4 +158,6 @@ export interface AuditLogEntry {
   status?: 'success' | 'error';
   error?: string;
   sourceScript?: string;
+  /** Request payload, redacted before writing (never contains secrets). */
+  payload?: Record<string, unknown>;
 }

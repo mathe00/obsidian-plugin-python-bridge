@@ -22,6 +22,7 @@ import { t } from './lang/translations'; // Import helpers
 import * as path from 'path'; // Import path for relative path calculation
 import * as fs from 'fs'; // Import fs for absolute path check
 import ActivationWarningModal from './ActivationWarningModal';
+import { getSecretValue, setSecretValue } from './secrets';
 
 // Inline FolderSuggest class definition
 // Inspired by Obsidian's internal file suggester and AutoNoteMover example
@@ -532,6 +533,115 @@ export default class PythonBridgeSettingTab extends PluginSettingTab {
         });
       });
 
+    // --- Security (v2.1.0) ---
+    new Setting(containerEl).setName(t('SETTINGS_SECURITY_TITLE')).setHeading();
+
+    // Bearer token display + copy + regenerate
+    const tokenSetting = new Setting(containerEl)
+      .setName(t('SETTINGS_AUTH_TOKEN_NAME'))
+      .setDesc(t('SETTINGS_AUTH_TOKEN_DESC'))
+      .setClass('python-bridge-setting-item');
+    tokenSetting.addText((text) => {
+      text.inputEl.type = 'password';
+      text.setValue(this.plugin.settings.authToken).setDisabled(true);
+      text.inputEl.classList.add('python-bridge-input-normal');
+      text.inputEl.style.minWidth = '260px';
+    });
+    tokenSetting.addButton((button) =>
+      button.setButtonText(t('SETTINGS_AUTH_COPY_BUTTON')).onClick(async () => {
+        await navigator.clipboard.writeText(this.plugin.settings.authToken);
+        new Notice(t('NOTICE_AUTH_TOKEN_COPIED'), 2500);
+      })
+    );
+    tokenSetting.addButton((button) =>
+      button
+        .setButtonText(t('SETTINGS_AUTH_REGENERATE_NAME'))
+        .onClick(async () => {
+          await this.plugin.regenerateAuthToken();
+          new Notice(t('NOTICE_AUTH_TOKEN_REGENERATED'), 4000);
+          this.display(); // Re-render so the (masked) field shows a token exists
+        })
+    );
+
+    // obsidian:// URI triggers (opt-in)
+    new Setting(containerEl)
+      .setName(t('SETTINGS_URI_TRIGGERS_NAME'))
+      .setDesc(t('SETTINGS_URI_TRIGGERS_DESC'))
+      .setClass('python-bridge-setting-item')
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.allowUriTriggers)
+          .onChange(async (value) => {
+            this.plugin.settings.allowUriTriggers = value;
+            await this.plugin.saveSettings();
+            this.plugin.logInfo(`URI triggers setting changed to: ${value}`);
+          })
+      );
+
+    // Permission enforcement (F5-lite)
+    new Setting(containerEl)
+      .setName(t('SETTINGS_ENFORCE_PERMISSIONS_NAME'))
+      .setDesc(t('SETTINGS_ENFORCE_PERMISSIONS_DESC'))
+      .setClass('python-bridge-setting-item')
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.enforceScriptPermissions)
+          .onChange(async (value) => {
+            this.plugin.settings.enforceScriptPermissions = value;
+            await this.plugin.saveSettings();
+            this.plugin.logInfo(
+              `Script permission enforcement changed to: ${value}`
+            );
+          })
+      );
+
+    // --- Advanced (v2.1.0) ---
+    new Setting(containerEl).setName(t('SETTINGS_ADVANCED_TITLE')).setHeading();
+
+    // Settings discovery mode (F1: safe AST parsing by default)
+    new Setting(containerEl)
+      .setName(t('SETTINGS_DISCOVERY_MODE_NAME'))
+      .setDesc(t('SETTINGS_DISCOVERY_MODE_DESC'))
+      .setClass('python-bridge-setting-item')
+      .addDropdown((dropdown) => {
+        dropdown.addOption('ast', t('SETTINGS_DISCOVERY_MODE_AST'));
+        dropdown.addOption('exec', t('SETTINGS_DISCOVERY_MODE_EXEC'));
+        dropdown
+          .setValue(this.plugin.settings.settingsDiscoveryMode)
+          .onChange(async (value) => {
+            if (value !== 'ast' && value !== 'exec') return;
+            this.plugin.settings.settingsDiscoveryMode = value;
+            await this.plugin.saveSettings();
+            this.plugin.logInfo(`Settings discovery mode changed to: ${value}`);
+          });
+      });
+
+    // Script execution timeout (B10 kill-switch)
+    new Setting(containerEl)
+      .setName(t('SETTINGS_EXEC_TIMEOUT_NAME'))
+      .setDesc(t('SETTINGS_EXEC_TIMEOUT_DESC'))
+      .setClass('python-bridge-setting-item')
+      .addText((text) => {
+        text.inputEl.type = 'number';
+        text.inputEl.min = '0';
+        text
+          .setPlaceholder('0')
+          .setValue(String(this.plugin.settings.scriptExecutionTimeout || 0));
+        text.inputEl.classList.add('python-bridge-input-normal');
+        text.onChange(async (value) => {
+          const seconds = parseInt(value.trim(), 10);
+          if (!isNaN(seconds) && seconds >= 0) {
+            this.plugin.settings.scriptExecutionTimeout = seconds;
+            await this.plugin.saveSettings();
+            text.inputEl.classList.remove('python-bridge-input-error');
+            text.inputEl.classList.add('python-bridge-input-normal');
+          } else {
+            text.inputEl.classList.remove('python-bridge-input-normal');
+            text.inputEl.classList.add('python-bridge-input-error');
+          }
+        });
+      });
+
     // Script Specific Settings
     new Setting(containerEl)
       .setName(t('SETTINGS_SCRIPT_SETTINGS_TITLE'))
@@ -922,6 +1032,38 @@ export default class PythonBridgeSettingTab extends PluginSettingTab {
                       scriptValues[settingDef.key] = value;
                       await this.plugin.saveSettings();
                     });
+                });
+                break;
+              case 'secret':
+                // Stored OUTSIDE data.json (localStorage, vault-scoped) so
+                // credentials never sync with the vault or land in git.
+                setting.addText((text) => {
+                  text.inputEl.type = 'password';
+                  const stored = getSecretValue(
+                    this.plugin,
+                    relativePath,
+                    settingDef.key
+                  );
+                  text
+                    .setValue(stored ?? '')
+                    .setPlaceholder(
+                      stored === undefined
+                        ? t('SETTINGS_SECRET_NOT_SET_PLACEHOLDER')
+                        : '••••••••'
+                    );
+                  text.onChange(
+                    debounce(async (value) => {
+                      setSecretValue(
+                        this.plugin,
+                        relativePath,
+                        settingDef.key,
+                        value.trim()
+                      );
+                      // Make sure no stale value lingers in data.json
+                      delete scriptValues[settingDef.key];
+                      await this.plugin.saveSettings();
+                    }, this.DEBOUNCE_DELAY)
+                  );
                 });
                 break;
               default:

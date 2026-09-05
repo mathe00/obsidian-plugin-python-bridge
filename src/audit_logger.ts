@@ -5,6 +5,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type ObsidianPythonBridge from './main';
 import type { AuditLogEntry } from './types';
+import { redactObject } from './utils/redact';
+import { secretKeysForDefinitions } from './secrets';
 
 /**
  * Gets the default audit log file path in the plugin directory.
@@ -87,8 +89,14 @@ export function writeAuditLogEntry(
     // Rotate logs if necessary
     rotateLogFiles(logFilePath, maxLogFileSize, maxLogFiles);
 
+    // Defense in depth: strip secret-looking values before serialization.
+    const sanitized: AuditLogEntry = {
+      ...entry,
+      payload: redactObject(entry.payload, collectSecretKeys(plugin)),
+    };
+
     // Format log entry as JSON string with newline
-    const logLine = JSON.stringify(entry) + '\n';
+    const logLine = JSON.stringify(sanitized) + '\n';
 
     // Append to log file
     fs.appendFileSync(logFilePath, logLine, 'utf8');
@@ -140,7 +148,8 @@ export function logApiAction(
   action: string,
   status: 'success' | 'error',
   sourceScript?: string,
-  error?: string
+  error?: string,
+  payload?: Record<string, unknown>
 ): void {
   const entry: AuditLogEntry = {
     timestamp: new Date().toISOString(),
@@ -149,7 +158,22 @@ export function logApiAction(
     status,
     sourceScript,
     error: status === 'error' ? error : undefined,
+    payload: redactObject(payload, collectSecretKeys(plugin)),
   };
 
   writeAuditLogEntry(plugin, entry);
+}
+
+/**
+ * Collects every secret setting key declared across all scripts, used to
+ * redact payloads before they are written anywhere persistent.
+ */
+function collectSecretKeys(plugin: ObsidianPythonBridge): Set<string> {
+  const all = new Set<string>();
+  for (const definitions of Object.values(
+    plugin.settings.scriptSettingsDefinitions || {}
+  )) {
+    for (const key of secretKeysForDefinitions(definitions)) all.add(key);
+  }
+  return all;
 }

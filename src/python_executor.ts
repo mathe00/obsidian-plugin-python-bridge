@@ -10,23 +10,61 @@ import { t } from './lang/translations'; // Import translation function
 import {
   SETTINGS_DISCOVERY_TIMEOUT,
   PYTHON_LIBRARY_FILENAME,
+  AST_DISCOVERY_SNIPPET,
 } from './constants';
 import type { ScriptSettingDefinition } from './types'; // Import types
 import ScriptSelectionModal from './ScriptSelectionModal'; // Import modal
 import { logScriptExecution } from './audit_logger'; // Import audit logger
 import { buildPythonEnv, buildPythonArgs } from './python_env'; // DRY env construction
+import { canonicalEquals } from './utils/canonicalJson';
+import { deleteScriptSecrets } from './secrets';
+
+/** Comment prefix scripts may use to declare their permission categories. */
+const PERMISSIONS_COMMENT_REGEX = /^#\s*obsidian-permissions:\s*(.+)$/im;
+
+/**
+ * Parses an optional `# obsidian-permissions: vault.read vault.write …`
+ * comment out of a script file WITHOUT executing anything.
+ * @returns Declared categories (empty list when absent).
+ */
+export function parseScriptPermissions(scriptAbsolutePath: string): string[] {
+  try {
+    // Read only the head of the file — permission comments belong up top.
+    const fd = fs.openSync(scriptAbsolutePath, 'r');
+    const buffer = Buffer.alloc(8192);
+    const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    fs.closeSync(fd);
+    const head = buffer.toString('utf8', 0, bytesRead);
+    const match = PERMISSIONS_COMMENT_REGEX.exec(head);
+    if (!match) return [];
+    return match[1]
+      .split(/[\s,]+/)
+      .map((token) => token.trim())
+      .filter((token) => token.length > 0);
+  } catch (error) {
+    // Unreadable file → no declared permissions (never throw here)
+    console.debug(
+      `[python-bridge] Could not read permission header from ${scriptAbsolutePath}:`,
+      error instanceof Error ? error.message : error
+    );
+    return [];
+  }
+}
 
 /**
  * Resolves the absolute path to the Python scripts folder based on settings.
- * Returns an empty string and logs an error if the path is invalid or not found.
+ * Returns null and logs an error if the path is invalid or not found (B14:
+ * null sentinel — an empty string was previously ambiguous).
  * @param plugin The ObsidianPythonBridge plugin instance.
- * @returns The absolute, normalized path to the scripts folder, or empty string.
+ * @returns The absolute, normalized path to the scripts folder, or null.
  */
-export function getScriptsFolderPath(plugin: ObsidianPythonBridge): string {
+export function getScriptsFolderPath(
+  plugin: ObsidianPythonBridge
+): string | null {
   const { pythonScriptsFolder } = plugin.settings;
   if (!pythonScriptsFolder || typeof pythonScriptsFolder !== 'string') {
     plugin.logWarn('Python scripts folder path is not configured in settings.');
-    return '';
+    return null;
   }
   let resolvedPath = '';
   if (path.isAbsolute(pythonScriptsFolder)) {
@@ -39,7 +77,7 @@ export function getScriptsFolderPath(plugin: ObsidianPythonBridge): string {
       plugin.logError(
         'Cannot resolve relative script path: Vault path unavailable.'
       );
-      return '';
+      return null;
     }
     resolvedPath = path.resolve(vaultPath, pythonScriptsFolder);
     resolvedPath = path.normalize(resolvedPath);
@@ -58,14 +96,14 @@ export function getScriptsFolderPath(plugin: ObsidianPythonBridge): string {
       plugin.logWarn(
         `Validation failed for scripts folder: ${resolvedPath} (Exists: ${exists}, IsDirectory: ${isDir})`
       );
-      return '';
+      return null;
     }
   } catch (error) {
     plugin.logError(
       `Error accessing resolved scripts folder path ${resolvedPath}:`,
       error
     );
-    return '';
+    return null;
   }
 }
 
@@ -206,6 +244,133 @@ export async function discoverScriptSettings(
 }
 
 /**
+ * AST-based settings discovery — SAFE mode (F1).
+ *
+ * Instead of executing the user's script, we run a tiny stdlib-only Python
+ * snippet that parses the file with `ast` and literal-evaluates the argument
+ * of `define_settings([...])`. User code NEVER runs, which makes discovery
+ * safe by construction even for scripts from untrusted sources.
+ *
+ * Outcomes:
+ *  - definitions array → discovered settings
+ *  - []                → no static settings found (or dynamic argument)
+ *
+ * Dynamic arguments (variables, computed lists) cannot be evaluated
+ * statically; they yield [] and a log hint pointing at exec mode.
+ */
+export async function discoverScriptSettingsAst(
+  plugin: ObsidianPythonBridge,
+  scriptAbsolutePath: string
+): Promise<ScriptSettingDefinition[] | null> {
+  const scriptName = path.basename(scriptAbsolutePath);
+  if (!plugin.pythonExecutable) {
+    plugin.logWarn(
+      `Cannot run AST discovery for ${scriptName}: Python executable not found.`
+    );
+    return null;
+  }
+  return new Promise((resolve) => {
+    const cmd = plugin.pythonExecutable!;
+    // uv wraps interpreter selection: `uv run python -c …`
+    const commandArgs =
+      cmd === 'uv'
+        ? ['run', 'python', '-c', AST_DISCOVERY_SNIPPET, scriptAbsolutePath]
+        : ['-c', AST_DISCOVERY_SNIPPET, scriptAbsolutePath];
+    const scriptDir = path.dirname(scriptAbsolutePath);
+    plugin.logDebug(`AST discovery for ${scriptName} using ${cmd}`);
+    let stdoutData = '';
+    let stderrData = '';
+    const proc = spawn(cmd, commandArgs, {
+      timeout: SETTINGS_DISCOVERY_TIMEOUT,
+      cwd: scriptDir,
+    });
+    proc.stdout?.on('data', (data) => (stdoutData += data.toString()));
+    proc.stderr?.on('data', (data) => (stderrData += data.toString()));
+    proc.on('error', (error) => {
+      plugin.logError(
+        `AST discovery failed to start for '${scriptName}': ${error.message}`
+      );
+      resolve(null);
+    });
+    proc.on('close', (code, signal) => {
+      if (signal === 'SIGTERM' || (proc.killed && signal === null)) {
+        plugin.logError(
+          `AST discovery timed out after ${SETTINGS_DISCOVERY_TIMEOUT}ms for '${scriptName}'.`
+        );
+        resolve(null);
+        return;
+      }
+      if (code !== 0) {
+        plugin.logError(
+          `AST discovery exited with code ${code} for '${scriptName}'. Stderr: ${stderrData.trim().slice(-500)}`
+        );
+        resolve(null);
+        return;
+      }
+      const trimmed = stdoutData.trim();
+      if (!trimmed) {
+        resolve([]);
+        return;
+      }
+      try {
+        const parsed = JSON.parse(trimmed);
+        // Sentinel objects emitted by the snippet:
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          if (parsed.__ast_dynamic__) {
+            plugin.logInfo(
+              `${scriptName}: define_settings() uses a dynamic argument; not statically analyzable. Switch this script's needs to a literal list or set discovery mode to "exec".`
+            );
+            resolve([]);
+            return;
+          }
+          if (parsed.__ast_error__) {
+            plugin.logWarn(
+              `${scriptName}: AST analysis error (${String(parsed.__ast_error__)}). Treating as no settings.`
+            );
+            resolve([]);
+            return;
+          }
+        }
+        if (!Array.isArray(parsed)) {
+          plugin.logWarn(
+            `${scriptName}: AST output was not an array (${typeof parsed}). Treating as no settings.`
+          );
+          resolve([]);
+          return;
+        }
+        plugin.logInfo(
+          `AST discovery found ${parsed.length} setting(s) for ${scriptName}.`
+        );
+        resolve(parsed as ScriptSettingDefinition[]);
+      } catch (error) {
+        plugin.logError(
+          `AST discovery JSON parse failure for '${scriptName}':`,
+          error
+        );
+        resolve([]);
+      }
+    });
+  });
+}
+
+/**
+ * Mode-aware discovery entry point used by the cache updater.
+ *  - "ast" (default): never executes user code (safe by construction).
+ *  - "exec": legacy behavior — runs each enabled script with
+ *    --get-settings-json. Opt-in for scripts that compute settings
+ *    dynamically at runtime.
+ */
+export async function discoverScriptSettingsAuto(
+  plugin: ObsidianPythonBridge,
+  scriptAbsolutePath: string
+): Promise<ScriptSettingDefinition[] | null> {
+  if (plugin.settings.settingsDiscoveryMode === 'exec') {
+    return discoverScriptSettings(plugin, scriptAbsolutePath);
+  }
+  return discoverScriptSettingsAst(plugin, scriptAbsolutePath);
+}
+
+/**
  * Scans the scripts folder, discovers settings for each script, and updates the cache.
  * Handles clearing cached definitions if discovery fails for a script.
  * @param plugin The ObsidianPythonBridge plugin instance.
@@ -320,8 +485,21 @@ export async function updateScriptSettingsCache(
     }
 
     try {
-      // Attempt to discover settings by running the script with --get-settings-json
-      const definitions = await discoverScriptSettings(
+      // Record declared permission categories (static file read, never executes).
+      const declaredPerms = parseScriptPermissions(scriptAbsolutePath);
+      if (declaredPerms.length > 0) {
+        plugin.settings.scriptPermissions[relativePath] = declaredPerms;
+      } else {
+        delete plugin.settings.scriptPermissions[relativePath];
+      }
+      if (declaredPerms.length > 0) {
+        plugin.logDebug(
+          `Script ${relativePath} declares permissions: ${declaredPerms.join(', ')}`
+        );
+      }
+
+      // Discover settings using the configured mode ("ast" = safe default)
+      const definitions = await discoverScriptSettingsAuto(
         plugin,
         scriptAbsolutePath
       );
@@ -334,9 +512,10 @@ export async function updateScriptSettingsCache(
         // Discovery succeeded (definitions can be an empty array if no settings are defined)
         newDefinitions[relativePath] = definitions;
         // Check if the discovered definitions differ from the cached ones
+        // (canonical comparison — B7 fix: order-insensitive, stable)
         if (
-          JSON.stringify(definitions) !==
-          JSON.stringify(
+          !canonicalEquals(
+            definitions,
             plugin.settings.scriptSettingsDefinitions[relativePath]
           )
         ) {
@@ -385,6 +564,8 @@ export async function updateScriptSettingsCache(
       );
       // Definition is already absent from newDefinitions because it wasn't in currentScriptPaths.
       // Clean up associated values and statuses.
+      deleteScriptSecrets(plugin, cachedPath); // Purge any stored credentials
+      delete plugin.settings.scriptPermissions[cachedPath];
       if (
         Object.prototype.hasOwnProperty.call(
           plugin.settings.scriptSettingsValues,
@@ -441,8 +622,7 @@ export async function updateScriptSettingsCache(
 
   // Check if the overall structure of definitions changed (covers additions/removals)
   if (
-    JSON.stringify(newDefinitions) !==
-    JSON.stringify(plugin.settings.scriptSettingsDefinitions)
+    !canonicalEquals(newDefinitions, plugin.settings.scriptSettingsDefinitions)
   ) {
     changesMade = true;
   }
@@ -595,9 +775,12 @@ export async function runPythonScript(
   try {
     await new Promise<void>((resolve, reject) => {
       plugin.logDebug(`Executing: ${executableToRun} ${fullArgs.join(' ')}`);
+      // Optional kill-switch (B10): settings.scriptExecutionTimeout seconds.
+      const timeoutSec = plugin.settings.scriptExecutionTimeout || 0;
       const pythonProcess = spawn(executableToRun, fullArgs, {
         env,
         cwd: scriptDir,
+        ...(timeoutSec > 0 ? { timeout: timeoutSec * 1000 } : {}),
       });
       let stderrOutput = '';
       pythonProcess.stderr?.on('data', (data) => {
@@ -619,7 +802,27 @@ export async function runPythonScript(
           );
         reject(error);
       });
-      pythonProcess.on('close', (code) => {
+      pythonProcess.on('close', (code, signal) => {
+        if (signal === 'SIGTERM' && timeoutSec > 0) {
+          plugin.logError(
+            `${scriptFilename} (${context}) was killed after exceeding the ${timeoutSec}s execution timeout.`
+          );
+          if (context === 'manual')
+            new Notice(
+              `${scriptFilename} ${t('NOTICE_SCRIPT_FAILED_EXIT_CODE_MIDDLE')} timeout (${timeoutSec}s).`,
+              6000
+            );
+          logScriptExecution(
+            plugin,
+            scriptFilename,
+            context,
+            'error',
+            undefined,
+            `Timed out after ${timeoutSec}s`
+          );
+          reject(new Error(`Script timed out after ${timeoutSec}s`));
+          return;
+        }
         plugin.logDebug(
           `${scriptFilename} (${context}, using ${pythonCmd}) finished with exit code ${code}.`
         );
@@ -1019,6 +1222,23 @@ export async function updateDynamicScriptCommands(
     } // Obsidian API lacks unregister. We just remove from our map.
   }
   commandIdsToRemove.forEach((id) => plugin.dynamicScriptCommands.delete(id));
+  // B9 improvement: Obsidian's public API has no unregister, but the internal
+  // command registry does. Attempt a guarded removal so stale commands
+  // disappear from the palette immediately instead of after a reload.
+  const commandsApi = (
+    plugin.app as unknown as {
+      commands?: { removeCommand?: (id: string) => unknown };
+    }
+  ).commands;
+  if (typeof commandsApi?.removeCommand === 'function') {
+    for (const id of commandIdsToRemove) {
+      try {
+        commandsApi.removeCommand(id);
+      } catch (error) {
+        plugin.logDebug(`Could not remove stale command ${id}:`, error);
+      }
+    }
+  }
   plugin.logDebug(
     `Dynamic script command update complete. Active commands: ${plugin.dynamicScriptCommands.size}`
   );

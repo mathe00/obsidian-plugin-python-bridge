@@ -164,3 +164,103 @@ class NotesMixin:
             raise ValueError("Path cannot be empty.")
         self._send_receive("open_note", {"path": path, "new_leaf": new_leaf})  # type: ignore[attr-defined]
         print(f"Request sent to open note link: {path} (new_leaf: {new_leaf})")
+
+    # ------------------------------------------------------------------
+    # Surgical writes & search (v2.1.0)
+    # ------------------------------------------------------------------
+
+    def append_to_note(self, path: str, content: str) -> None:  # type: ignore[misc]
+        """Append content to the end of a note without rewriting the whole file.
+
+        The plugin performs an atomic read-modify-write, so user edits in the
+        editor cannot interleave with this change.
+
+        Args:
+            path: Vault-relative note path (with ``.md``).
+            content: Text to append.
+        """
+        if not path:
+            raise ValueError("Path cannot be empty.")
+        self._send_receive("append_to_note", {"path": path, "content": content})  # type: ignore[attr-defined]
+        print(f"Content appended to: {path}")
+
+    def prepend_to_note(self, path: str, content: str) -> None:  # type: ignore[misc]
+        """Insert content right after the frontmatter block (or at the very top).
+
+        Args:
+            path: Vault-relative note path (with ``.md``).
+            content: Text to insert.
+        """
+        if not path:
+            raise ValueError("Path cannot be empty.")
+        self._send_receive("prepend_to_note", {"path": path, "content": content})  # type: ignore[attr-defined]
+        print(f"Content prepended to: {path}")
+
+    def replace_in_section(  # type: ignore[misc]
+        self,
+        path: str,
+        heading: str,
+        find_text: str,
+        replace_text: str,
+    ) -> None:
+        """Replace the first occurrence of *find_text* inside one heading section.
+
+        The section spans from the first heading whose text equals *heading*
+        (exact match, without the leading ``#``) down to the next heading of
+        the same or higher level. Everything is recomputed on the freshest
+        file content at write time, so concurrent edits cannot corrupt the
+        rest of the note.
+
+        Args:
+            path: Vault-relative note path (with ``.md``).
+            heading: Exact heading text WITHOUT leading ``#`` characters.
+            find_text: Text to locate inside that section.
+            replace_text: Replacement text.
+
+        Raises:
+            ObsidianCommError: If the heading or the text is not found.
+        """
+        if not all([path, heading, find_text]):
+            raise ValueError("path, heading, and find_text are required.")
+        self._send_receive(
+            "replace_in_section",
+            {
+                "path": path,
+                "heading": heading,
+                "find_text": find_text,
+                "replace_text": replace_text,
+            },
+        )  # type: ignore[attr-defined]
+        print(f"Replaced text inside section '{heading}' of: {path}")
+
+    def search_notes(  # type: ignore[misc]
+        self,
+        query: str,
+        case_sensitive: bool = False,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Full-text search across every Markdown note in the vault.
+
+        Args:
+            query: Text to search for (non-empty).
+            case_sensitive: Match case exactly (default ``False``).
+            limit: Maximum number of matches returned (default 100,
+                   hard-capped at 1000 by the plugin).
+
+        Returns:
+            A dict with:
+              * ``matches``: list of ``{path, line, text}`` (1-based line numbers,
+                matching line trimmed to 200 characters).
+              * ``truncated``: ``True`` when the scan stopped early.
+              * ``scanned``: number of notes scanned (diagnostics).
+        """
+        if not query or not query.strip():
+            raise ValueError("query must be a non-empty string.")
+        return self._send_receive(  # type: ignore[attr-defined]
+            "search_notes",
+            {
+                "query": query,
+                "case_sensitive": case_sensitive,
+                "limit": limit,
+            },
+        )

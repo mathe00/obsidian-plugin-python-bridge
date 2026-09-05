@@ -36,13 +36,20 @@ def test_connection(
 ) -> None:
     """Perform a quick liveness check against the Obsidian plugin HTTP server.
 
-    Sends a dummy POST with action ``_test_connection_ping``.  The server
-    will respond with an error (unknown action) — that is *expected* and
-    treated as success.  Any other outcome (timeout, connection refused, …)
-    is raised as :class:`ObsidianCommError`.
+    Sends action ``_test_connection_ping`` and **requires** a successful JSON
+    response whose data equals ``"pong"`` (B3 fix: a non-JSON 4xx body used to
+    be treated as success, which could mask real problems).
+
+    Special cases handled explicitly:
+
+    * ``401`` — the server requires bearer-token auth: raised with clear
+      guidance about the ``OBSIDIAN_BRIDGE_TOKEN`` environment variable.
+    * ``Unknown action`` JSON error — an *outdated plugin* is installed: kept
+      as a soft-success with a loud upgrade notice (client/plugin usually
+      ship together, so this should be rare).
 
     Raises:
-        ObsidianCommError: If the server cannot be reached.
+        ObsidianCommError: If the server cannot be reached or rejects the client.
     """
     test_action = "_test_connection_ping"
     print(f"Testing connection to {base_url}...")
@@ -54,28 +61,63 @@ def test_connection(
             timeout=timeout,
         )
 
-        # Any 4xx/5xx with the expected "unknown action" body means the
-        # server is alive and routing correctly.
-        if 400 <= response.status_code < 600:
+        # --- Auth required (v2.1.0 servers) ---
+        if response.status_code == 401:
+            raise ObsidianCommError(
+                "The Obsidian Python Bridge plugin rejected the connection "
+                "(HTTP 401): a bearer token is required. Set the "
+                "OBSIDIAN_BRIDGE_TOKEN environment variable to the token "
+                "shown in the plugin settings before running your script "
+                "(scripts launched BY the plugin get this automatically).",
+                action=test_action,
+                status_code=401,
+            )
+
+        # --- Expected success path: {"status": "success", "data": "pong"} ---
+        if response.status_code < 400:
             try:
-                error_data = response.json()
-                if "error" in error_data and (
-                    f"Unknown action: {test_action}" in error_data["error"] or "Not Found" in error_data["error"]
-                ):
-                    print("Connection test successful (server responded as expected).")
-                    return
-            except requests.exceptions.JSONDecodeError:
-                pass
-            # Non-JSON error body — still means the server is up
+                data = response.json()
+            except requests.exceptions.JSONDecodeError as e:
+                raise ObsidianCommError(
+                    "Connection test received a non-JSON success response — "
+                    f"is something else listening on this port? Raw body: "
+                    f"'{response.text[:200]}'",
+                    action=test_action,
+                    status_code=response.status_code,
+                ) from e
+            if isinstance(data, dict) and data.get("status") == "success" and data.get("data") == "pong":
+                print("Connection test successful (pong received).")
+                return
+            raise ObsidianCommError(
+                f"Connection test received an unexpected response: {data}",
+                action=test_action,
+                status_code=response.status_code,
+            )
+
+        # --- 4xx/5xx: only accept the legacy "unknown action" body (old plugin) ---
+        try:
+            error_data = response.json()
+        except requests.exceptions.JSONDecodeError as e:
+            raise ObsidianCommError(
+                f"Connection test failed with HTTP {response.status_code} and a "
+                f"non-JSON body (is something else listening on this port?). "
+                f"Raw body: '{response.text[:200]}'",
+                action=test_action,
+                status_code=response.status_code,
+            ) from e
+        if isinstance(error_data, dict) and f"Unknown action: {test_action}" in str(error_data.get("error", "")):
             print(
-                f"Connection test partially successful (server responded with "
-                f"status {response.status_code}). Assuming OK.",
+                "WARNING: Connected to an OUTDATED Python Bridge plugin "
+                "(no ping action). Please update the Obsidian plugin to "
+                "match this client version.",
+                file=sys.stderr,
             )
             return
-
-        # Unexpected 2xx/3xx
-        response.raise_for_status()
-        print("Connection test successful (received unexpected 2xx/3xx status).")
+        raise ObsidianCommError(
+            f"Connection test failed: {error_data}",
+            action=test_action,
+            status_code=response.status_code,
+        )
 
     except requests.exceptions.Timeout:
         raise ObsidianCommError(
@@ -110,6 +152,7 @@ def send_receive(
     timeout: float = 10.0,
     *,
     execution_mode: str = "normal",
+    source_script: str | None = None,
 ) -> Any:
     """Send an action request to the Obsidian plugin and return the response data.
 
@@ -143,6 +186,10 @@ def send_receive(
         "action": action,
         "payload": payload if payload is not None else {},
     }
+    # B13: identify the calling script so the plugin can keep meaningful
+    # audit trails and enforce per-script permission declarations.
+    if source_script:
+        request_data["_meta"] = {"source_script": source_script}
     response_text = ""
 
     try:

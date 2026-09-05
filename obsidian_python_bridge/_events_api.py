@@ -10,6 +10,8 @@ fires, the plugin re-executes the script with ``OBSIDIAN_EVENT_NAME`` and
 
 from __future__ import annotations
 
+from typing import Any
+
 from ._exceptions import ObsidianCommError
 
 
@@ -73,3 +75,55 @@ class EventsMixin:
             },
         )
         print(f"Event listener unregistration request sent for: {event_name}")
+
+    # ------------------------------------------------------------------
+    # Long-poll event consumption (v2.1.0, daemon-friendly)
+    # ------------------------------------------------------------------
+
+    def wait_for_event(  # type: ignore[misc]
+        self,
+        event_name: str | None = None,
+        timeout_ms: int = 60000,
+    ) -> dict[str, Any]:
+        """Wait (long-poll) for the next queued event instead of re-spawning.
+
+        The plugin queues every event this script is registered for (see
+        :meth:`register_event_listener`). A long-lived process can consume
+        them push-style::
+
+            obsidian.register_event_listener("vault-modify")
+            while True:
+                event = obsidian.wait_for_event(timeout_ms=60000)
+                print(event["eventName"], event["payload"])
+
+        Args:
+            event_name: Optional filter — only events with this name are
+                        consumed; others stay queued.
+            timeout_ms: How long to wait before giving up (default 60 000 ms;
+                        capped by the plugin at 60 000 ms).
+
+        Returns:
+            ``{"eventName": str, "payload": dict, "timestamp": ISO-8601}``
+
+        Raises:
+            ObsidianCommError: On timeout or communication failure.
+        """
+        if not self._script_relative_path_for_api:  # type: ignore[attr-defined]
+            raise ObsidianCommError(
+                "Cannot wait for events: script path was not determined "
+                "during initialization. Ensure OBSIDIAN_SCRIPT_RELATIVE_PATH "
+                "environment variable is set.",
+                action="wait_for_event",
+            )
+        payload: dict[str, Any] = {
+            "scriptPath": self._script_relative_path_for_api,  # type: ignore[attr-defined]
+            "timeout_ms": timeout_ms,
+        }
+        if event_name:
+            payload["event_name"] = event_name
+        # Client-side timeout must exceed the server-side long-poll window.
+        result = self._send_receive(  # type: ignore[attr-defined]
+            "wait_for_event", payload, timeout=(timeout_ms / 1000.0) + 10.0
+        )
+        print(f"Event received: {result.get('eventName') if isinstance(result, dict) else result}")
+        return result

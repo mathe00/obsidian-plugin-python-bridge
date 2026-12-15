@@ -7,12 +7,12 @@
 
 > Run Python scripts inside Obsidian — read and modify notes, react to vault
 > events, show native modals, and declare settings that render as native UI.
-> **This repository is archived and no longer maintained. Forks welcome.**
+> **This repository is archived and no longer maintained.**
 
 > [!WARNING]
 > **Archived (December 2026).** No further development, releases, or security
 > fixes are planned. The final code on `main` remains available as-is under
-> the MIT license — see [Forking](#forking) if you want to continue it.
+> the MIT license — see [Forking](#forking) for the license terms.
 
 ---
 
@@ -31,8 +31,10 @@
   problem this plugin solved — "I am a Python developer who does not want
   to touch JS/TS" — has mostly evaporated. See
   [The maintainer's note](#the-maintainers-note) below.
-- **If you still want it:** fork it. Everything here is MIT-licensed. The
-  last state of the code is the starting point, not a promise.
+- **If you still need it for a special use case:** the code remains
+  available under MIT — fork, copy, clone, or reimplement it if you wish.
+  That is a license permission, not an invitation: no maintenance or
+  support should be expected from this repository.
 
 ---
 
@@ -64,9 +66,10 @@ community-store review still pending since 2024, and a codebase that
 grew faster than its test coverage.
 
 So I prefer to archive this repository cleanly, with an honest README,
-rather than let it rot silently. **If this plugin is useful to you, fork
-it and make it yours** — that is exactly what the MIT license is for. No
-permission needed.
+rather than let it rot silently. The code stays available under MIT:
+anyone with a special use case may fork, clone, copy, or reimplement
+parts of it — at their own initiative and maintenance cost. I am not
+encouraging forks; I am simply not standing in anyone's way.
 
 ---
 
@@ -144,9 +147,11 @@ in May 2026) — check dates before following them.
 
 ## Forking
 
-Forking is explicitly welcome — encouraged, even. suggested path:
+Forking is permitted by the MIT license — not encouraged by this
+repository, simply not prevented. If you have a special use case in mind,
+the mechanics are unremarkable:
 
-1. Fork this repository on GitHub (fork license: MIT, see [License](#license)).
+1. Fork or clone this repository on GitHub (license: MIT, see [License](#license)), or copy/reimplement whatever parts you need.
 2. Remove or replace this archival notice and adapt the name/description.
 3. If you intend to publish to the Obsidian community store, give the
    plugin a **unique manifest `id`** and re-run the store review process —
@@ -155,8 +160,9 @@ Forking is explicitly welcome — encouraged, even. suggested path:
    The `validate` script gained a bundling smoke check in the final commit;
    everything beyond that is yours to build.
 
-Credit in your fork's README is appreciated but not required (MIT terms in
-[LICENSE](LICENSE) apply).
+The MIT attribution terms in [LICENSE](LICENSE) apply. Nothing here
+creates an expectation of review, support, or maintenance from the
+original author.
 
 ---
 

@@ -1,6 +1,6 @@
 {
   "name": "obsidian-python-bridge",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "🐍 A plugin that lets you write plugins in Python! Yes, it's as crazy as it sounds!",
   "main": "main.js",
   "scripts": {
@@ -11,7 +11,7 @@
     "lint": "eslint . --ext .ts",
     "lint:fix": "eslint . --ext .ts --fix",
     "format": "prettier --write \"**/*.{ts,js,json,md,css}\"",
-    "validate": "eslint . --ext .ts --fix && prettier --write \"**/*.{ts,js,json,md,css}\" && uv run ruff format . && uv run ruff check --fix . && tsc -noEmit -skipLibCheck",
+    "validate": "eslint . --ext .ts --fix && prettier --write \"**/*.{ts,js,json,md,css}\" && uv run ruff format . && uv run ruff check --fix . && tsc -noEmit -skipLibCheck && bun esbuild.config.mjs production",
     "prepare": "husky"
   },
   "keywords": [
